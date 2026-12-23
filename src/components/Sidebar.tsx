@@ -29,6 +29,7 @@ import {
 export type AppModule =
   | 'dashboard'
   | 'cases'
+  | 'case_grouping'
   | 'ai_intelligence'
   | 'investigation'
   | 'root_cause'
@@ -58,7 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggle
 }) => {
   const { currentUser, canManageUsers, canManageMasterData, isPic } = useAuth();
-  const { stats } = useCases();
+  const { stats, activeMasterCases } = useCases();
 
   // Collapsed desktop state (compact icon-only vs full width)
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -81,7 +82,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badgeColor: 'bg-blue-100 text-blue-900',
     },
     ...(!isPic
-      ? [{ id: 'ai_intelligence' as AppModule, label: 'SJI AI Intelligence', icon: Sparkles }]
+      ? [
+          {
+            id: 'case_grouping' as AppModule,
+            label: 'Case Grouping',
+            icon: Layers,
+            badge: activeMasterCases.length > 0 ? activeMasterCases.length : undefined,
+            badgeColor: 'bg-indigo-100 text-indigo-900',
+          },
+          { id: 'ai_intelligence' as AppModule, label: 'SJI AI Intelligence', icon: Sparkles },
+        ]
       : []),
   ];
 

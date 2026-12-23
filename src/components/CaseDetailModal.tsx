@@ -59,8 +59,11 @@ import {
   Cog,
   Box,
   Scale,
-  Compass
+  Compass,
+  Layers,
+  Unlink
 } from 'lucide-react';
+import { getRelationshipBadgeClasses } from './MasterCaseDetailModal';
 import {
   generateCaseAiSummary,
   generateAiInvestigationSummary,
@@ -86,9 +89,12 @@ export const CaseDetailModal: React.FC = () => {
     handleDeleteCase,
     detailActiveTab,
     setDetailActiveTab,
+    masterCases,
+    handleUnlinkCase,
   } = useCases();
 
-  const { currentUser, canInvestigate, canDeleteCase } = useAuth();
+  const { currentUser, canInvestigate, canDeleteCase, isPic } = useAuth();
+  const [isUnlinkingFromMaster, setIsUnlinkingFromMaster] = useState(false);
 
   // Edit Case Modal
   const [showEditModal, setShowEditModal] = useState(false);
@@ -769,6 +775,58 @@ export const CaseDetailModal: React.FC = () => {
                   </span>
                 </div>
               </div>
+
+              {/* Case Relationship & Master Case Grouping Info */}
+              {(() => {
+                const relStatus = selectedCase.relationshipStatus || (selectedCase.masterCaseId ? 'Similar Case' : 'Single Case');
+                const linkedGroup = selectedCase.masterCaseId
+                  ? masterCases.find((g) => g.id === selectedCase.masterCaseId && !g.isDissolved)
+                  : undefined;
+                return (
+                  <div className="p-3.5 bg-white rounded-xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span className="font-bold text-slate-700">Relationship Status:</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getRelationshipBadgeClasses(
+                          relStatus
+                        )}`}
+                      >
+                        {relStatus}
+                      </span>
+                      {selectedCase.masterCaseCode && (
+                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                          Master Case: {selectedCase.masterCaseCode}
+                          {linkedGroup ? ` (${linkedGroup.linkedCaseIds.length} linked reports)` : ''}
+                        </span>
+                      )}
+                    </div>
+                    {!isPic && linkedGroup && (
+                      <button
+                        type="button"
+                        disabled={isUnlinkingFromMaster}
+                        onClick={async () => {
+                          setIsUnlinkingFromMaster(true);
+                          try {
+                            await handleUnlinkCase(
+                              linkedGroup,
+                              selectedCase,
+                              'Unlinked from Case Detail Modal by HR'
+                            );
+                          } finally {
+                            setIsUnlinkingFromMaster(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold disabled:opacity-50 self-start sm:self-auto"
+                        title="Unlink from Master Case without deleting this original grievance record"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        {isUnlinkingFromMaster ? 'Unlinking...' : 'Unlink from Master Case'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Complainant & Protected Reporter Info */}
               <div className="p-4 bg-white rounded-xl border border-slate-200 space-y-2">

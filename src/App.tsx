@@ -10,6 +10,7 @@ import { Header } from './components/Header';
 import { Sidebar, AppModule } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
 import { CaseManagementView } from './components/CaseManagementView';
+import { CaseGroupingView } from './components/CaseGroupingView';
 import { InvestigationView } from './components/InvestigationView';
 import { RootCauseView } from './components/RootCauseView';
 import { ActionPlanView } from './components/ActionPlanView';
@@ -68,7 +69,14 @@ const AppContent: React.FC = () => {
             )}
 
             {currentModule === 'cases' && (
-              <CaseManagementView onOpenCase={handleOpenCase} />
+              <CaseManagementView
+                onOpenCase={handleOpenCase}
+                onNavigateToGrouping={() => setCurrentModule('case_grouping')}
+              />
+            )}
+
+            {currentModule === 'case_grouping' && (
+              <CaseGroupingView onOpenCase={handleOpenCase} />
             )}
 
             {currentModule === 'ai_intelligence' && (

@@ -1,7 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
-import { GrievanceCase } from '../types';
+import { GrievanceCase, MasterCaseGroup, CaseRelationshipStatus } from '../types';
 import {
   subscribeToCases,
+  subscribeToMasterCases,
+  createMasterCaseGroup,
+  linkCasesToMasterCase,
+  unlinkCaseFromMasterCase,
+  updateMasterCaseDetails,
+  dissolveMasterCaseGroup,
   createCase,
   updateCaseRecord,
   deleteCaseRecord,
@@ -59,6 +65,43 @@ interface CaseContextType {
     pendingSyncCount: number;
   };
   handleSyncOffline: () => Promise<{ synced: number; errors: string[] }>;
+  // Multiple Case Identification & Grouping
+  masterCases: MasterCaseGroup[];
+  activeMasterCases: MasterCaseGroup[];
+  handleCreateMasterCase: (
+    params: {
+      masterCaseId: string;
+      title: string;
+      relationshipStatus: CaseRelationshipStatus;
+      hrNotes?: string;
+      sharedKeywords?: string[];
+    },
+    casesToLink: GrievanceCase[]
+  ) => Promise<MasterCaseGroup>;
+  handleLinkCasesToMasterCase: (
+    group: MasterCaseGroup,
+    casesToAdd: GrievanceCase[],
+    relationshipStatus?: CaseRelationshipStatus,
+    hrNotes?: string
+  ) => Promise<MasterCaseGroup>;
+  handleUnlinkCase: (
+    group: MasterCaseGroup,
+    targetCase: GrievanceCase,
+    reason: string
+  ) => Promise<MasterCaseGroup>;
+  handleUpdateMasterCase: (
+    group: MasterCaseGroup,
+    updates: {
+      title?: string;
+      relationshipStatus?: CaseRelationshipStatus;
+      hrNotes?: string;
+    },
+    reason?: string
+  ) => Promise<MasterCaseGroup>;
+  handleDissolveMasterCase: (
+    group: MasterCaseGroup,
+    reason: string
+  ) => Promise<void>;
   stats: {
     total: number;
     activeCount: number;
@@ -84,6 +127,7 @@ const CaseContext = createContext<CaseContextType | undefined>(undefined);
 export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { currentUser } = useAuth();
   const [cases, setCases] = useState<GrievanceCase[]>([]);
+  const [masterCases, setMasterCases] = useState<MasterCaseGroup[]>([]);
   const [selectedCase, setSelectedCase] = useState<GrievanceCase | null>(null);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState<boolean>(false);
   const [isNewCaseModalOpen, setIsNewCaseModalOpen] = useState<boolean>(false);
@@ -122,6 +166,22 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => unsubscribe();
   }, [currentUser?.id]);
+
+  useEffect(() => {
+    if (!currentUser) {
+      setMasterCases([]);
+      return;
+    }
+    const unsubGroups = subscribeToMasterCases((groups) => {
+      setMasterCases(groups);
+    });
+    return () => unsubGroups();
+  }, [currentUser?.id]);
+
+  const activeMasterCases = useMemo(
+    () => masterCases.filter((g) => !g.isDissolved),
+    [masterCases]
+  );
 
   const resetFilters = () => {
     setSearchQuery('');
@@ -229,6 +289,212 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCases((prev) => prev.filter((c) => c.id !== caseId));
     setSelectedCase((prev) => (prev && prev.id === caseId ? null : prev));
     setIsDetailModalOpen(false);
+  };
+
+  const handleCreateMasterCase = async (
+    params: {
+      masterCaseId: string;
+      title: string;
+      relationshipStatus: CaseRelationshipStatus;
+      hrNotes?: string;
+      sharedKeywords?: string[];
+    },
+    casesToLink: GrievanceCase[]
+  ): Promise<MasterCaseGroup> => {
+    if (!currentUser) throw new Error('Unauthorized');
+    const created = await createMasterCaseGroup(params, casesToLink, currentUser);
+    const idSet = new Set(created.linkedCaseIds);
+    const nowStamp = created.updatedAt.substring(0, 16);
+    setMasterCases((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
+    setCases((prev) =>
+      prev.map((c) =>
+        idSet.has(c.id)
+          ? {
+              ...c,
+              masterCaseId: created.id,
+              masterCaseCode: created.masterCaseId,
+              relationshipStatus: created.relationshipStatus,
+              lastUpdate: nowStamp,
+            }
+          : c
+      )
+    );
+    setSelectedCase((prev) =>
+      prev && idSet.has(prev.id)
+        ? {
+            ...prev,
+            masterCaseId: created.id,
+            masterCaseCode: created.masterCaseId,
+            relationshipStatus: created.relationshipStatus,
+            lastUpdate: nowStamp,
+          }
+        : prev
+    );
+    return created;
+  };
+
+  const handleLinkCasesToMasterCase = async (
+    group: MasterCaseGroup,
+    casesToAdd: GrievanceCase[],
+    relationshipStatus?: CaseRelationshipStatus,
+    hrNotes?: string
+  ): Promise<MasterCaseGroup> => {
+    if (!currentUser) throw new Error('Unauthorized');
+    const updated = await linkCasesToMasterCase(
+      group,
+      cases,
+      casesToAdd,
+      currentUser,
+      relationshipStatus,
+      hrNotes
+    );
+    const idSet = new Set(updated.linkedCaseIds);
+    const nowStamp = updated.updatedAt.substring(0, 16);
+    setMasterCases((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+    setCases((prev) =>
+      prev.map((c) =>
+        idSet.has(c.id)
+          ? {
+              ...c,
+              masterCaseId: updated.id,
+              masterCaseCode: updated.masterCaseId,
+              relationshipStatus: updated.relationshipStatus,
+              lastUpdate: nowStamp,
+            }
+          : c
+      )
+    );
+    setSelectedCase((prev) =>
+      prev && idSet.has(prev.id)
+        ? {
+            ...prev,
+            masterCaseId: updated.id,
+            masterCaseCode: updated.masterCaseId,
+            relationshipStatus: updated.relationshipStatus,
+            lastUpdate: nowStamp,
+          }
+        : prev
+    );
+    return updated;
+  };
+
+  const handleUnlinkCase = async (
+    group: MasterCaseGroup,
+    targetCase: GrievanceCase,
+    reason: string
+  ): Promise<MasterCaseGroup> => {
+    if (!currentUser) throw new Error('Unauthorized');
+    const updated = await unlinkCaseFromMasterCase(group, targetCase, cases, currentUser, reason);
+    const nowStamp = updated.updatedAt.substring(0, 16);
+    setMasterCases((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id === targetCase.id) {
+          return {
+            ...c,
+            masterCaseId: null,
+            masterCaseCode: null,
+            relationshipStatus: 'Single Case',
+            lastUpdate: nowStamp,
+          };
+        }
+        if (updated.linkedCaseIds.length === 1 && c.id === updated.linkedCaseIds[0]) {
+          return {
+            ...c,
+            relationshipStatus: 'Single Case',
+            lastUpdate: nowStamp,
+          };
+        }
+        return c;
+      })
+    );
+    setSelectedCase((prev) =>
+      prev && prev.id === targetCase.id
+        ? {
+            ...prev,
+            masterCaseId: null,
+            masterCaseCode: null,
+            relationshipStatus: 'Single Case',
+            lastUpdate: nowStamp,
+          }
+        : prev
+    );
+    return updated;
+  };
+
+  const handleUpdateMasterCase = async (
+    group: MasterCaseGroup,
+    updates: {
+      title?: string;
+      relationshipStatus?: CaseRelationshipStatus;
+      hrNotes?: string;
+    },
+    reason?: string
+  ): Promise<MasterCaseGroup> => {
+    if (!currentUser) throw new Error('Unauthorized');
+    const updated = await updateMasterCaseDetails(group, updates, currentUser, reason);
+    const idSet = new Set(updated.linkedCaseIds);
+    const nowStamp = updated.updatedAt.substring(0, 16);
+    setMasterCases((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+    if (updated.relationshipStatus !== group.relationshipStatus) {
+      setCases((prev) =>
+        prev.map((c) =>
+          idSet.has(c.id)
+            ? { ...c, relationshipStatus: updated.relationshipStatus, lastUpdate: nowStamp }
+            : c
+        )
+      );
+      setSelectedCase((prev) =>
+        prev && idSet.has(prev.id)
+          ? { ...prev, relationshipStatus: updated.relationshipStatus, lastUpdate: nowStamp }
+          : prev
+      );
+    }
+    return updated;
+  };
+
+  const handleDissolveMasterCase = async (group: MasterCaseGroup, reason: string): Promise<void> => {
+    if (!currentUser) throw new Error('Unauthorized');
+    await dissolveMasterCaseGroup(group, currentUser, reason);
+    const idSet = new Set(group.linkedCaseIds);
+    const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    setMasterCases((prev) =>
+      prev.map((g) =>
+        g.id === group.id
+          ? {
+              ...g,
+              isDissolved: true,
+              dissolvedAt: nowStamp,
+              dissolvedBy: currentUser.displayName,
+              dissolvedReason: reason,
+            }
+          : g
+      )
+    );
+    setCases((prev) =>
+      prev.map((c) =>
+        idSet.has(c.id)
+          ? {
+              ...c,
+              masterCaseId: null,
+              masterCaseCode: null,
+              relationshipStatus: 'Single Case',
+              lastUpdate: nowStamp,
+            }
+          : c
+      )
+    );
+    setSelectedCase((prev) =>
+      prev && idSet.has(prev.id)
+        ? {
+            ...prev,
+            masterCaseId: null,
+            masterCaseCode: null,
+            relationshipStatus: 'Single Case',
+            lastUpdate: nowStamp,
+          }
+        : prev
+    );
   };
 
   const handleImportCases = async (newCases: Partial<GrievanceCase>[]): Promise<number> => {
@@ -349,6 +615,13 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         openCaseDetail,
         syncStatus,
         handleSyncOffline,
+        masterCases,
+        activeMasterCases,
+        handleCreateMasterCase,
+        handleLinkCasesToMasterCase,
+        handleUnlinkCase,
+        handleUpdateMasterCase,
+        handleDissolveMasterCase,
         stats,
       }}
     >

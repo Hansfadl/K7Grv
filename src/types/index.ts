@@ -74,6 +74,39 @@ export interface GrievanceCase {
   closureRemarks?: string | null;
   approvedBy?: string | null;
   createdBy?: string | null;
+  // Multiple Case Identification & Grouping (preserves original Ticket ID)
+  masterCaseId?: string | null;
+  masterCaseCode?: string | null;
+  relationshipStatus?: CaseRelationshipStatus;
+}
+
+export type CaseRelationshipStatus = 'Single Case' | 'Similar Case' | 'Recurring Case';
+
+export interface MasterCaseGroup {
+  id: string;
+  masterCaseId: string; // e.g., MGRV-2026-0001
+  title: string;
+  relationshipStatus: CaseRelationshipStatus;
+  linkedCaseIds: string[];
+  linkedTicketIds: string[];
+  categories: string[];
+  departments: string[];
+  locations: string[];
+  sharedKeywords?: string[];
+  hrNotes?: string | null;
+  approvalStatus: 'Pending Verification' | 'Verified by HR';
+  verifiedBy: string;
+  verifiedById: string;
+  verifiedByRole: string;
+  verifiedAt: string;
+  createdBy: string;
+  createdById: string;
+  createdAt: string;
+  updatedAt: string;
+  isDissolved?: boolean;
+  dissolvedAt?: string | null;
+  dissolvedBy?: string | null;
+  dissolvedReason?: string | null;
 }
 
 // 1. Investigation Module (Linked to Ticket ID, 9 fields, NO signature, internal investigator info)

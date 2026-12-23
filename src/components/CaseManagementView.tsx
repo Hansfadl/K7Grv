@@ -23,14 +23,20 @@ import {
   AlertTriangle,
   X,
   Edit3,
-  Calendar
+  Calendar,
+  Layers
 } from 'lucide-react';
+import { getRelationshipBadgeClasses } from './MasterCaseDetailModal';
 
 interface CaseManagementViewProps {
   onOpenCase: (c: GrievanceCase) => void;
+  onNavigateToGrouping?: () => void;
 }
 
-export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCase }) => {
+export const CaseManagementView: React.FC<CaseManagementViewProps> = ({
+  onOpenCase,
+  onNavigateToGrouping,
+}) => {
   const [departments, setDepartments] = useState<MasterDepartment[]>(INITIAL_DEPARTMENTS);
   const [categories, setCategories] = useState<MasterCategory[]>(INITIAL_CATEGORIES);
 
@@ -45,9 +51,10 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
     setIsNewCaseModalOpen,
     setIsImportModalOpen,
     handleDeleteCase,
+    masterCases,
   } = useCases();
 
-  const { currentUser, canRegisterCase, canDeleteCase, confidentialMode } = useAuth();
+  const { currentUser, canRegisterCase, canDeleteCase, confidentialMode, isPic } = useAuth();
 
   // Filters State
   const [searchQuery, setSearchQuery] = useState('');
@@ -58,6 +65,7 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
   const [instrumentFilter, setInstrumentFilter] = useState('all');
   const [startDateFilter, setStartDateFilter] = useState('');
   const [endDateFilter, setEndDateFilter] = useState('');
+  const [relationshipFilter, setRelationshipFilter] = useState('all');
 
   // Edit Case Modal State
   const [caseToEdit, setCaseToEdit] = useState<GrievanceCase | null>(null);
@@ -78,6 +86,7 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
     setInstrumentFilter('all');
     setStartDateFilter('');
     setEndDateFilter('');
+    setRelationshipFilter('all');
   };
 
   // Comprehensive multi-criteria filtering
@@ -95,6 +104,7 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
           (c.assignedPic && c.assignedPic.toLowerCase().includes(q)) ||
           (c.location && c.location.toLowerCase().includes(q)) ||
           (c.involvedParties && c.involvedParties.toLowerCase().includes(q)) ||
+          (c.masterCaseCode && c.masterCaseCode.toLowerCase().includes(q)) ||
           c.description.toLowerCase().includes(q);
         if (!matchesQuery) return false;
       }
@@ -118,6 +128,10 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
       if (startDateFilter && c.dateReceived < startDateFilter) return false;
       if (endDateFilter && c.dateReceived > endDateFilter) return false;
 
+      // 8. Relationship Status
+      const rel = c.relationshipStatus || (c.masterCaseId ? 'Similar Case' : 'Single Case');
+      if (relationshipFilter !== 'all' && rel !== relationshipFilter) return false;
+
       return true;
     });
   }, [
@@ -130,6 +144,7 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
     instrumentFilter,
     startDateFilter,
     endDateFilter,
+    relationshipFilter,
   ]);
 
   const confirmDelete = async () => {
@@ -260,6 +275,18 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
                   <span>Import Excel</span>
                 </button>
               </>
+            )}
+
+            {!isPic && onNavigateToGrouping && (
+              <button
+                type="button"
+                onClick={onNavigateToGrouping}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 hover:bg-indigo-600 hover:text-white text-indigo-700 text-xs font-semibold transition"
+                title="Identify and group similar complaints under a Master Case ID"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Case Grouping</span>
+              </button>
             )}
 
             <div className="flex items-center space-x-1">
@@ -423,6 +450,25 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
               </button>
             </div>
           </div>
+
+          {/* Relationship Status Filter Pills */}
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">Relationship:</span>
+            {['all', 'Single Case', 'Similar Case', 'Recurring Case'].map((val) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setRelationshipFilter(val)}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition ${
+                  relationshipFilter === val
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {val === 'all' ? 'All Cases' : val}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -462,20 +508,37 @@ export const CaseManagementView: React.FC<CaseManagementViewProps> = ({ onOpenCa
                     onClick={() => onOpenCase(c)}
                     className="hover:bg-blue-50/50 cursor-pointer transition"
                   >
-                    {/* Ticket ID & Instrument */}
+                    {/* Ticket ID, Instrument & Grouping Badge */}
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div className="font-mono font-bold text-blue-700">{c.ticketId}</div>
-                      <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold border ${
-                        c.channelReceived === 'Online'
-                          ? 'bg-blue-50 text-blue-700 border-blue-200'
-                          : c.channelReceived === 'Grievance Box'
-                          ? 'bg-amber-50 text-amber-700 border-amber-200'
-                          : c.channelReceived === 'Verbal'
-                          ? 'bg-purple-50 text-purple-700 border-purple-200'
-                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      }`}>
-                        {c.channelReceived || 'Online'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                        <span className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold border ${
+                          c.channelReceived === 'Online'
+                            ? 'bg-blue-50 text-blue-700 border-blue-200'
+                            : c.channelReceived === 'Grievance Box'
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : c.channelReceived === 'Verbal'
+                            ? 'bg-purple-50 text-purple-700 border-purple-200'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        }`}>
+                          {c.channelReceived || 'Online'}
+                        </span>
+                        {c.masterCaseCode && (() => {
+                          const grp = masterCases.find((g) => g.id === c.masterCaseId);
+                          const cnt = grp ? grp.linkedCaseIds.length : 1;
+                          return (
+                            <span
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold border ${getRelationshipBadgeClasses(
+                                c.relationshipStatus || 'Similar Case'
+                              )}`}
+                              title={`Linked to Master Case ${c.masterCaseCode} (${cnt} reports)`}
+                            >
+                              <Layers className="w-2.5 h-2.5" />
+                              {c.masterCaseCode} ({cnt})
+                            </span>
+                          );
+                        })()}
+                      </div>
                     </td>
 
                     {/* Date Received */}

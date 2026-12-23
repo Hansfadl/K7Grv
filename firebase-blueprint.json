@@ -53,7 +53,10 @@
         "resolutionSummary": { "type": "string", "maxLength": 3000 },
         "closureRemarks": { "type": "string", "maxLength": 2000 },
         "approvedBy": { "type": "string", "maxLength": 128 },
-        "createdBy": { "type": "string", "maxLength": 128 }
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "masterCaseId": { "type": "string", "maxLength": 128 },
+        "masterCaseCode": { "type": "string", "maxLength": 64 },
+        "relationshipStatus": { "type": "string", "enum": ["Single Case", "Similar Case", "Recurring Case"] }
       },
       "required": ["ticketId", "dateReceived", "department", "complaintCategory", "priority", "status"]
     },
@@ -213,6 +216,38 @@
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["analysisType", "title", "reviewStatus", "createdBy", "createdAt"]
+    },
+    "MasterCaseGroup": {
+      "title": "MasterCaseGroup",
+      "description": "HR-verified Master Case grouping linking multiple grievance reports while preserving original Ticket IDs and independent root causes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "masterCaseId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 256 },
+        "relationshipStatus": { "type": "string", "enum": ["Single Case", "Similar Case", "Recurring Case"] },
+        "linkedCaseIds": { "type": "array", "items": { "type": "string" } },
+        "linkedTicketIds": { "type": "array", "items": { "type": "string" } },
+        "categories": { "type": "array", "items": { "type": "string" } },
+        "departments": { "type": "array", "items": { "type": "string" } },
+        "locations": { "type": "array", "items": { "type": "string" } },
+        "sharedKeywords": { "type": "array", "items": { "type": "string" } },
+        "hrNotes": { "type": "string", "maxLength": 2000 },
+        "approvalStatus": { "type": "string", "enum": ["Pending Verification", "Verified by HR"] },
+        "verifiedBy": { "type": "string", "maxLength": 128 },
+        "verifiedById": { "type": "string", "maxLength": 128 },
+        "verifiedByRole": { "type": "string", "maxLength": 128 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdById": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "isDissolved": { "type": "boolean" },
+        "dissolvedAt": { "type": "string", "maxLength": 64 },
+        "dissolvedBy": { "type": "string", "maxLength": 128 },
+        "dissolvedReason": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["masterCaseId", "title", "relationshipStatus", "linkedCaseIds", "linkedTicketIds", "approvalStatus", "verifiedBy", "createdAt"]
     }
   },
   "firestore": {
@@ -259,6 +294,10 @@
     "/ai_insights/{insightId}": {
       "schema": "AiAnalysisRecord",
       "description": "Collection of period management insights, risk assessments, and repeat pattern analyses"
+    },
+    "/master_cases/{masterCaseId}": {
+      "schema": "MasterCaseGroup",
+      "description": "Collection of HR-verified Master Case groupings linking multiple related grievance tickets"
     },
     "/audit_logs/{logId}": {
       "schema": "AuditLog",

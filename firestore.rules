@@ -76,6 +76,24 @@ service cloud.firestore {
       allow write: if isValidId(insightId);
     }
 
+    // Master Cases: HR-verified groupings linking multiple grievance tickets
+    match /master_cases/{masterCaseId} {
+      allow read, list: if true;
+      allow create, update: if isValidId(masterCaseId)
+        && request.resource.data.masterCaseId is string
+        && request.resource.data.masterCaseId.size() > 0
+        && request.resource.data.masterCaseId.size() <= 64
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 256
+        && request.resource.data.relationshipStatus in ['Single Case', 'Similar Case', 'Recurring Case']
+        && request.resource.data.linkedCaseIds is list
+        && request.resource.data.linkedCaseIds.size() <= 500
+        && request.resource.data.linkedTicketIds is list
+        && request.resource.data.linkedTicketIds.size() <= 500;
+      allow delete: if false; // Preserve dissolved Master Cases for audit trail
+    }
+
     // Audit Logs: Append-only compliance & access tracking ledger
     match /audit_logs/{logId} {
       allow read, list: if true;

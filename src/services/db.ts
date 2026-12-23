@@ -7,6 +7,8 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
+  query,
+  limit,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -23,7 +25,10 @@ import {
   CaseStatus,
   GrievanceInstrument,
   AiAnalysisRecord,
-  AiReviewStatus
+  AiReviewStatus,
+  MasterCaseGroup,
+  CaseRelationshipStatus,
+  AuditLog
 } from '../types';
 import {
   INITIAL_CASES,
@@ -384,15 +389,20 @@ export async function logAuditAction(log: {
   device?: string;
 }): Promise<void> {
   const logId = `aud-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+  const entry: AuditLog = {
+    ...log,
+    id: logId,
+    timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+    device: log.device || getDeviceSummary(),
+  };
   try {
-    await setDoc(doc(db, 'audit_logs', logId), {
-      ...log,
-      id: logId,
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
-      device: log.device || getDeviceSummary(),
-    });
+    await setDoc(doc(db, 'audit_logs', logId), sanitizeForFirestore(entry));
   } catch {
-    // quiet fail
+    // quiet fail for non-blocking audit writes
+  }
+  if (log.action && log.action.startsWith('GROUP_')) {
+    const cached = getLocalData<AuditLog[]>('grouping_audit_logs', []);
+    setLocalData('grouping_audit_logs', [entry, ...cached].slice(0, 200));
   }
 }
 
@@ -1561,3 +1571,530 @@ export async function updateGlobalAiInsightReview(
     details: `Meninjau insight AI global (${existing?.analysisType || insightId}) dengan status: ${reviewStatus}.${reviewNotes ? ` Catatan: ${reviewNotes}` : ''}`,
   });
 }
+
+// ==========================================
+// 11. MULTIPLE CASE IDENTIFICATION & GROUPING
+// ==========================================
+
+function deriveGroupMetadata(linkedCases: GrievanceCase[]) {
+  const categories = Array.from(new Set(linkedCases.map((c) => c.complaintCategory).filter(Boolean)));
+  const departments = Array.from(new Set(linkedCases.map((c) => c.department).filter(Boolean)));
+  const locations = Array.from(
+    new Set(linkedCases.map((c) => (c.location || '').trim()).filter(Boolean))
+  );
+  return {
+    linkedCaseIds: linkedCases.map((c) => c.id),
+    linkedTicketIds: linkedCases.map((c) => c.ticketId),
+    categories,
+    departments,
+    locations,
+  };
+}
+
+export function subscribeToMasterCases(callback: (groups: MasterCaseGroup[]) => void) {
+  const path = 'master_cases';
+  const q = query(collection(db, path), limit(200));
+
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
+      const list: MasterCaseGroup[] = [];
+      snapshot.forEach((docSnap) => {
+        list.push({ id: docSnap.id, ...(docSnap.data() as Omit<MasterCaseGroup, 'id'>) });
+      });
+      list.sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || ''));
+      setLocalData('master_cases', list);
+      callback(list);
+    },
+    (error) => {
+      console.warn(`Firestore master_cases subscription fallback (${path}):`, error.message);
+      const cached = getLocalData<MasterCaseGroup[]>('master_cases', []);
+      callback(cached);
+    }
+  );
+
+  return unsubscribe;
+}
+
+export async function createMasterCaseGroup(
+  params: {
+    masterCaseId: string;
+    title: string;
+    relationshipStatus: CaseRelationshipStatus;
+    hrNotes?: string;
+    sharedKeywords?: string[];
+  },
+  casesToLink: GrievanceCase[],
+  user: UserProfile
+): Promise<MasterCaseGroup> {
+  if (casesToLink.length < 2) {
+    throw new Error('Select at least 2 grievance tickets to create a Master Case group.');
+  }
+
+  const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const groupDocId = `mc-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+  const meta = deriveGroupMetadata(casesToLink);
+
+  const newGroup: MasterCaseGroup = sanitizeForFirestore({
+    id: groupDocId,
+    masterCaseId: params.masterCaseId.trim().toUpperCase().slice(0, 64),
+    title: params.title.trim().slice(0, 256),
+    relationshipStatus: params.relationshipStatus,
+    ...meta,
+    sharedKeywords: (params.sharedKeywords || []).slice(0, 12),
+    hrNotes: params.hrNotes?.trim().slice(0, 2000) || null,
+    approvalStatus: 'Verified by HR',
+    verifiedBy: user.displayName,
+    verifiedById: user.id,
+    verifiedByRole: formatRoleName(user.role),
+    verifiedAt: nowStamp,
+    createdBy: user.displayName,
+    createdById: user.id,
+    createdAt: nowStamp,
+    updatedAt: nowStamp,
+    isDissolved: false,
+    dissolvedAt: null,
+    dissolvedBy: null,
+    dissolvedReason: null,
+  });
+
+  const groupPath = `master_cases/${groupDocId}`;
+  try {
+    await setDoc(doc(db, 'master_cases', groupDocId), newGroup);
+  } catch (err: any) {
+    console.warn(`Firestore createMasterCaseGroup fallback (${groupPath}):`, err.message);
+    notifySyncError(`Failed to sync Master Case ${newGroup.masterCaseId} to Firestore: ${err.message}`);
+  }
+
+  // Update local master_cases cache
+  const existingGroups = getLocalData<MasterCaseGroup[]>('master_cases', []);
+  setLocalData('master_cases', [newGroup, ...existingGroups.filter((g) => g.id !== groupDocId)]);
+
+  // Tag each linked case with lightweight reference (preserves original Ticket ID & details)
+  const localCases = getLocalData<GrievanceCase[]>('cases', []);
+  const linkedIdSet = new Set(meta.linkedCaseIds);
+
+  for (const c of casesToLink) {
+    const linkUpdates = sanitizeForFirestore({
+      masterCaseId: groupDocId,
+      masterCaseCode: newGroup.masterCaseId,
+      relationshipStatus: params.relationshipStatus,
+      lastUpdate: nowStamp.substring(0, 16),
+    });
+    try {
+      await setDoc(doc(db, 'cases', c.id), linkUpdates, { merge: true });
+    } catch (err: any) {
+      console.warn(`Firestore link case update fallback (cases/${c.id}):`, err.message);
+    }
+  }
+
+  setLocalData(
+    'cases',
+    localCases.map((c) =>
+      linkedIdSet.has(c.id)
+        ? {
+            ...c,
+            masterCaseId: groupDocId,
+            masterCaseCode: newGroup.masterCaseId,
+            relationshipStatus: params.relationshipStatus,
+            lastUpdate: nowStamp.substring(0, 16),
+          }
+        : c
+    )
+  );
+
+  await logAuditAction({
+    userId: user.id,
+    userName: user.displayName,
+    userRole: formatRoleName(user.role),
+    action: 'GROUP_CREATE_MASTER_CASE',
+    caseId: groupDocId,
+    ticketId: newGroup.masterCaseId,
+    details: `Created Master Case ${newGroup.masterCaseId} ("${newGroup.title}") with status "${newGroup.relationshipStatus}". Verified by HR (${user.displayName}). Linked ${meta.linkedTicketIds.length} tickets: ${meta.linkedTicketIds.join(', ')}. Root causes remain independent per ticket.${params.hrNotes?.trim() ? ` Rationale: ${params.hrNotes.trim()}` : ''}`,
+  });
+
+  return newGroup;
+}
+
+export async function linkCasesToMasterCase(
+  group: MasterCaseGroup,
+  allCases: GrievanceCase[],
+  casesToAdd: GrievanceCase[],
+  user: UserProfile,
+  relationshipStatus?: CaseRelationshipStatus,
+  hrNotes?: string
+): Promise<MasterCaseGroup> {
+  if (casesToAdd.length === 0) return group;
+
+  const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const existingLinkedCases = allCases.filter((c) => group.linkedCaseIds.includes(c.id));
+  const mergedMap = new Map<string, GrievanceCase>();
+  existingLinkedCases.forEach((c) => mergedMap.set(c.id, c));
+  casesToAdd.forEach((c) => mergedMap.set(c.id, c));
+  const mergedCases = Array.from(mergedMap.values());
+
+  const meta = deriveGroupMetadata(mergedCases);
+  const nextStatus = relationshipStatus || group.relationshipStatus;
+  const updatedGroup: MasterCaseGroup = sanitizeForFirestore({
+    ...group,
+    ...meta,
+    relationshipStatus: nextStatus,
+    hrNotes:
+      hrNotes !== undefined && hrNotes.trim() !== ''
+        ? hrNotes.trim().slice(0, 2000)
+        : (group.hrNotes ?? null),
+    approvalStatus: 'Verified by HR',
+    verifiedBy: user.displayName,
+    verifiedById: user.id,
+    verifiedByRole: formatRoleName(user.role),
+    verifiedAt: nowStamp,
+    updatedAt: nowStamp,
+  });
+
+  try {
+    await setDoc(doc(db, 'master_cases', group.id), updatedGroup, { merge: true });
+  } catch (err: any) {
+    console.warn(`Firestore linkCasesToMasterCase fallback (master_cases/${group.id}):`, err.message);
+    notifySyncError(`Failed to update Master Case ${group.masterCaseId}: ${err.message}`);
+  }
+
+  const existingGroups = getLocalData<MasterCaseGroup[]>('master_cases', []);
+  setLocalData(
+    'master_cases',
+    existingGroups.map((g) => (g.id === group.id ? updatedGroup : g))
+  );
+
+  // Update newly added tickets (and existing if status changed)
+  const casesNeedingUpdate =
+    nextStatus !== group.relationshipStatus ? mergedCases : casesToAdd;
+
+  for (const c of casesNeedingUpdate) {
+    const linkUpdates = sanitizeForFirestore({
+      masterCaseId: group.id,
+      masterCaseCode: group.masterCaseId,
+      relationshipStatus: nextStatus,
+      lastUpdate: nowStamp.substring(0, 16),
+    });
+    try {
+      await setDoc(doc(db, 'cases', c.id), linkUpdates, { merge: true });
+    } catch (err: any) {
+      console.warn(`Firestore case link update fallback (cases/${c.id}):`, err.message);
+    }
+  }
+
+  const updateIdSet = new Set(casesNeedingUpdate.map((c) => c.id));
+  const localCases = getLocalData<GrievanceCase[]>('cases', []);
+  setLocalData(
+    'cases',
+    localCases.map((c) =>
+      updateIdSet.has(c.id)
+        ? {
+            ...c,
+            masterCaseId: group.id,
+            masterCaseCode: group.masterCaseId,
+            relationshipStatus: nextStatus,
+            lastUpdate: nowStamp.substring(0, 16),
+          }
+        : c
+    )
+  );
+
+  const addedTickets = casesToAdd.map((c) => c.ticketId).join(', ');
+  await logAuditAction({
+    userId: user.id,
+    userName: user.displayName,
+    userRole: formatRoleName(user.role),
+    action: 'GROUP_LINK_CASES',
+    caseId: group.id,
+    ticketId: group.masterCaseId,
+    details: `Linked ${casesToAdd.length} additional ticket(s) (${addedTickets}) to Master Case ${group.masterCaseId}. Total linked reports: ${meta.linkedTicketIds.length}. Relationship status: ${nextStatus}. Verified by HR (${user.displayName}).${hrNotes?.trim() ? ` Notes: ${hrNotes.trim()}` : ''}`,
+  });
+
+  return updatedGroup;
+}
+
+export async function unlinkCaseFromMasterCase(
+  group: MasterCaseGroup,
+  targetCase: GrievanceCase,
+  allCases: GrievanceCase[],
+  user: UserProfile,
+  reason: string
+): Promise<MasterCaseGroup> {
+  const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const remainingCases = allCases.filter(
+    (c) => group.linkedCaseIds.includes(c.id) && c.id !== targetCase.id
+  );
+  const remainingIds = group.linkedCaseIds.filter((id) => id !== targetCase.id);
+  const remainingTickets = group.linkedTicketIds.filter((tid) => tid !== targetCase.ticketId);
+  const meta = remainingCases.length > 0
+    ? deriveGroupMetadata(remainingCases)
+    : {
+        linkedCaseIds: remainingIds,
+        linkedTicketIds: remainingTickets,
+        categories: group.categories,
+        departments: group.departments,
+        locations: group.locations,
+      };
+
+  const nextStatus: CaseRelationshipStatus =
+    remainingIds.length <= 1 ? 'Single Case' : group.relationshipStatus;
+
+  const updatedGroup: MasterCaseGroup = sanitizeForFirestore({
+    ...group,
+    ...meta,
+    relationshipStatus: nextStatus,
+    updatedAt: nowStamp,
+  });
+
+  try {
+    await setDoc(doc(db, 'master_cases', group.id), updatedGroup, { merge: true });
+  } catch (err: any) {
+    console.warn(`Firestore unlinkCaseFromMasterCase fallback (master_cases/${group.id}):`, err.message);
+    notifySyncError(`Failed to unlink ${targetCase.ticketId} from ${group.masterCaseId}: ${err.message}`);
+  }
+
+  const existingGroups = getLocalData<MasterCaseGroup[]>('master_cases', []);
+  setLocalData(
+    'master_cases',
+    existingGroups.map((g) => (g.id === group.id ? updatedGroup : g))
+  );
+
+  // Restore original grievance record to Single Case WITHOUT deleting it
+  const unlinkUpdates = sanitizeForFirestore({
+    masterCaseId: null,
+    masterCaseCode: null,
+    relationshipStatus: 'Single Case' as CaseRelationshipStatus,
+    lastUpdate: nowStamp.substring(0, 16),
+  });
+  try {
+    await setDoc(doc(db, 'cases', targetCase.id), unlinkUpdates, { merge: true });
+  } catch (err: any) {
+    console.warn(`Firestore case unlink fallback (cases/${targetCase.id}):`, err.message);
+  }
+
+  // If only 1 ticket remains, keep its link to Master Case or update its relationship status to Single Case
+  if (remainingIds.length === 1) {
+    const lastCaseId = remainingIds[0];
+    try {
+      await setDoc(
+        doc(db, 'cases', lastCaseId),
+        sanitizeForFirestore({ relationshipStatus: 'Single Case', lastUpdate: nowStamp.substring(0, 16) }),
+        { merge: true }
+      );
+    } catch {
+      // non-blocking
+    }
+  }
+
+  const localCases = getLocalData<GrievanceCase[]>('cases', []);
+  setLocalData(
+    'cases',
+    localCases.map((c) => {
+      if (c.id === targetCase.id) {
+        return {
+          ...c,
+          masterCaseId: null,
+          masterCaseCode: null,
+          relationshipStatus: 'Single Case',
+          lastUpdate: nowStamp.substring(0, 16),
+        };
+      }
+      if (remainingIds.length === 1 && c.id === remainingIds[0]) {
+        return {
+          ...c,
+          relationshipStatus: 'Single Case',
+          lastUpdate: nowStamp.substring(0, 16),
+        };
+      }
+      return c;
+    })
+  );
+
+  await logAuditAction({
+    userId: user.id,
+    userName: user.displayName,
+    userRole: formatRoleName(user.role),
+    action: 'GROUP_UNLINK_CASE',
+    caseId: group.id,
+    ticketId: targetCase.ticketId,
+    details: `Unlinked Ticket ${targetCase.ticketId} from Master Case ${group.masterCaseId}. Original grievance record preserved as "Single Case". Remaining linked reports: ${remainingIds.length}. Reason: ${reason.trim() || 'HR review adjustment'}.`,
+  });
+
+  return updatedGroup;
+}
+
+export async function updateMasterCaseDetails(
+  group: MasterCaseGroup,
+  updates: {
+    title?: string;
+    relationshipStatus?: CaseRelationshipStatus;
+    hrNotes?: string;
+  },
+  user: UserProfile,
+  reason?: string
+): Promise<MasterCaseGroup> {
+  const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const nextStatus = updates.relationshipStatus || group.relationshipStatus;
+  const updatedGroup: MasterCaseGroup = sanitizeForFirestore({
+    ...group,
+    title: updates.title !== undefined ? updates.title.trim().slice(0, 256) : group.title,
+    relationshipStatus: nextStatus,
+    hrNotes: updates.hrNotes !== undefined ? updates.hrNotes.trim().slice(0, 2000) || null : group.hrNotes,
+    verifiedBy: user.displayName,
+    verifiedById: user.id,
+    verifiedByRole: formatRoleName(user.role),
+    verifiedAt: nowStamp,
+    updatedAt: nowStamp,
+  });
+
+  try {
+    await setDoc(doc(db, 'master_cases', group.id), updatedGroup, { merge: true });
+  } catch (err: any) {
+    console.warn(`Firestore updateMasterCaseDetails fallback (master_cases/${group.id}):`, err.message);
+  }
+
+  const existingGroups = getLocalData<MasterCaseGroup[]>('master_cases', []);
+  setLocalData(
+    'master_cases',
+    existingGroups.map((g) => (g.id === group.id ? updatedGroup : g))
+  );
+
+  if (nextStatus !== group.relationshipStatus) {
+    for (const cid of group.linkedCaseIds) {
+      try {
+        await setDoc(
+          doc(db, 'cases', cid),
+          sanitizeForFirestore({ relationshipStatus: nextStatus, lastUpdate: nowStamp.substring(0, 16) }),
+          { merge: true }
+        );
+      } catch {
+        // non-blocking
+      }
+    }
+    const idSet = new Set(group.linkedCaseIds);
+    const localCases = getLocalData<GrievanceCase[]>('cases', []);
+    setLocalData(
+      'cases',
+      localCases.map((c) =>
+        idSet.has(c.id) ? { ...c, relationshipStatus: nextStatus, lastUpdate: nowStamp.substring(0, 16) } : c
+      )
+    );
+  }
+
+  await logAuditAction({
+    userId: user.id,
+    userName: user.displayName,
+    userRole: formatRoleName(user.role),
+    action:
+      nextStatus !== group.relationshipStatus
+        ? 'GROUP_UPDATE_RELATIONSHIP'
+        : 'GROUP_UPDATE_MASTER_CASE',
+    caseId: group.id,
+    ticketId: group.masterCaseId,
+    details: `Updated Master Case ${group.masterCaseId}. Status: ${group.relationshipStatus} -> ${nextStatus}. Title: "${updatedGroup.title}".${reason ? ` Reason: ${reason}` : ''}`,
+  });
+
+  return updatedGroup;
+}
+
+export async function dissolveMasterCaseGroup(
+  group: MasterCaseGroup,
+  user: UserProfile,
+  reason: string
+): Promise<void> {
+  const nowStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const dissolvedGroup: MasterCaseGroup = sanitizeForFirestore({
+    ...group,
+    isDissolved: true,
+    dissolvedAt: nowStamp,
+    dissolvedBy: user.displayName,
+    dissolvedReason: (reason.trim() || 'Dissolved by HR').slice(0, 1000),
+    updatedAt: nowStamp,
+  });
+
+  try {
+    await setDoc(doc(db, 'master_cases', group.id), dissolvedGroup, { merge: true });
+  } catch (err: any) {
+    console.warn(`Firestore dissolveMasterCaseGroup fallback:`, err.message);
+  }
+
+  const existingGroups = getLocalData<MasterCaseGroup[]>('master_cases', []);
+  setLocalData(
+    'master_cases',
+    existingGroups.map((g) => (g.id === group.id ? dissolvedGroup : g))
+  );
+
+  // Preserve ALL original grievance cases; simply unlink them
+  for (const cid of group.linkedCaseIds) {
+    try {
+      await setDoc(
+        doc(db, 'cases', cid),
+        sanitizeForFirestore({
+          masterCaseId: null,
+          masterCaseCode: null,
+          relationshipStatus: 'Single Case',
+          lastUpdate: nowStamp.substring(0, 16),
+        }),
+        { merge: true }
+      );
+    } catch {
+      // non-blocking
+    }
+  }
+
+  const idSet = new Set(group.linkedCaseIds);
+  const localCases = getLocalData<GrievanceCase[]>('cases', []);
+  setLocalData(
+    'cases',
+    localCases.map((c) =>
+      idSet.has(c.id)
+        ? {
+            ...c,
+            masterCaseId: null,
+            masterCaseCode: null,
+            relationshipStatus: 'Single Case',
+            lastUpdate: nowStamp.substring(0, 16),
+          }
+        : c
+    )
+  );
+
+  await logAuditAction({
+    userId: user.id,
+    userName: user.displayName,
+    userRole: formatRoleName(user.role),
+    action: 'GROUP_DISSOLVE_MASTER_CASE',
+    caseId: group.id,
+    ticketId: group.masterCaseId,
+    details: `Dissolved Master Case ${group.masterCaseId} ("${group.title}"). All ${group.linkedTicketIds.length} original ticket(s) (${group.linkedTicketIds.join(', ')}) were unlinked and preserved as "Single Case". Reason: ${reason.trim() || 'HR decision'}.`,
+  });
+}
+
+export async function getGroupingAuditLogs(): Promise<AuditLog[]> {
+  const localLogs = getLocalData<AuditLog[]>('grouping_audit_logs', []);
+  try {
+    const q = query(collection(db, 'audit_logs'), limit(250));
+    const snapshot = await getDocs(q);
+    const remoteLogs: AuditLog[] = [];
+    snapshot.forEach((docSnap) => {
+      const data = docSnap.data() as AuditLog;
+      if (data.action && data.action.startsWith('GROUP_')) {
+        remoteLogs.push({ ...data, id: docSnap.id });
+      }
+    });
+    const mergedMap = new Map<string, AuditLog>();
+    remoteLogs.forEach((l) => mergedMap.set(l.id, l));
+    localLogs.forEach((l) => {
+      if (!mergedMap.has(l.id)) mergedMap.set(l.id, l);
+    });
+    const merged = Array.from(mergedMap.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+    setLocalData('grouping_audit_logs', merged.slice(0, 200));
+    return merged;
+  } catch (err: any) {
+    console.warn('Grouping audit log read fallback:', err.message);
+    return localLogs.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+  }
+}
+
